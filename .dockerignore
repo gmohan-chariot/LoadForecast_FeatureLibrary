@@ -1,0 +1,13 @@
+.git
+.pytest_cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+azure_batch/.env.adf
+dist/
+sync_*.log
+catalog_ui/feature_catalog.html
+catalog_ui/_inline_script.js
+catalog_ui/_extracted_catalog_script.js

@@ -1,0 +1,4 @@
+.env
+dist/
+*.zip
+azure_batch/.env.adf

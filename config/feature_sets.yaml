@@ -1,0 +1,461 @@
+# config/feature_sets.yaml
+# ─────────────────────────────────────────────────────────────────────────────
+# Declarative registry of all feature sets.
+#
+# KEY DESIGN DECISIONS (v2):
+#   - All feature sets refresh DAILY at 02:00 UTC
+#   - Meter and weather data are at HOURLY grain (obs_ts = top of each hour)
+#   - Minimal in-memory cleansing ONLY (never persisted as a separate step):
+#       * Strip % from Cloud_Cover  →  convert to float fraction 0-1
+#       * Cast ObsTime / read_ts    →  datetime
+#       * Forward-fill missing values per station/meter (weather: max 2h, meter: max 1h)
+#   - NO outlier removal, NO gap interpolation, NO derived variables at curated layer
+#   - Data scientists access ADLS or Azure SQL DIRECTLY (no package required)
+#   - Inference pipelines run independently in Vue; they consume ml.features_online via SQL
+#
+# FEATURE COUNTS (from CE_ST_LF__Feature_definitions.xlsx):
+#   Intermediates (not stored):       11
+#   Weather Weighting (WR/BUS):        9   → feature set: weather_weighted_wr_bus
+#   Weather Weighting (PV):           11   → feature set: weather_weighted_pv
+#   Irradiance Metrics:                2   → included inside weather_weighted_pv
+#   Cyclic Features:                  12   → feature set: cyclic_features
+#   Calendar Features:                 9   → feature set: calendar_features
+#   Load Lags (PV):                    4   → feature set: load_lags_pv
+#   Temp Lags (WR/BUS):               18   → feature set: temp_lags_wr_bus
+#   Temp MVA (WR):                    12   → feature set: temp_mva_wr
+#   Temp MVA (BUS):                    3   → feature set: temp_mva_bus
+#   Thermal Stress (BUS):              2   → feature set: thermal_stress
+#   Non-linear Weather (WR/BUS):       3   → feature set: nonlinear_weather
+#   Delayed MVA PV:                   11   → feature set: delayed_mva_pv
+#   Growth Tracking (WR/BUS):          2   → feature set: growth_tracking
+#   ──────────────────────────────────────
+#   Total ML features:                98
+# ─────────────────────────────────────────────────────────────────────────────
+
+feature_sets:
+
+  # ── 1. Weather Weighted — WR/BUS ──────────────────────────────────────────
+  weather_weighted_wr_bus:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: curated
+    source_tables: [weather_observations, meter_readings]
+    target_path: consumption/weather_weighted_wr_bus
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/weather_weighted.py
+    notes: >
+      WR/BUS weights: Wi = MA(Load_i) / sum(MA(Load_j)).
+      MA window = 168 hours (7 days), closed='left', min_periods=168.
+      Cloud_Cover % already stripped to fraction 0-1 by ingest_weather.py.
+    features:
+      - {name: WA_Temp,        dtype: float, unit: "°F",      nullable: true,  description: "Load-weighted average dry-bulb temperature across stations"}
+      - {name: WA_Dew_Point,   dtype: float, unit: "°F",      nullable: true,  description: "Load-weighted average dew point temperature"}
+      - {name: WA_Wind_Chill,  dtype: float, unit: "°F",      nullable: true,  description: "Load-weighted average wind chill index"}
+      - {name: WA_Heat_Index,  dtype: float, unit: "°F",      nullable: true,  description: "Load-weighted average heat index"}
+      - {name: WA_Wind_Speed,  dtype: float, unit: "mph",     nullable: true,  description: "Load-weighted average wind speed"}
+      - {name: WA_Wind_Dir,    dtype: float, unit: "degrees", nullable: true,  description: "Load-weighted average wind direction (0-360)"}
+      - {name: WA_RH,          dtype: float, unit: "%",       nullable: true,  description: "Load-weighted average relative humidity"}
+      - {name: WA_Cloud_Cover, dtype: float, unit: "fraction",nullable: true,  description: "Load-weighted average cloud cover (fraction 0-1, % stripped in-memory)"}
+      - {name: WA_Precip,      dtype: float, unit: "inches",  nullable: true,  description: "Load-weighted average precipitation intensity"}
+
+  # ── 2. Weather Weighted — PV ───────────────────────────────────────────────
+  weather_weighted_pv:
+    version: 1
+    grain: hourly
+    load_profile: [PV]
+    source_layer: curated
+    source_tables: [weather_observations, meter_readings]
+    target_path: consumption/weather_weighted_pv
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/weather_weighted_pv.py
+    notes: >
+      PV weights use net-load ratio approach:
+        R{import,L} = Import_L / total_Import_load
+        R{export,L} = Export_L / total_Export_load
+        SL = |R{import,L} - R{export,L}|
+        WL = SL / sum(SL)
+      Includes Clear_Sky_GHI and Cloudy_Sky_GHI derived during weather ingestion
+      from station ZIP coordinates and Cloud_Cover.
+    features:
+      - {name: WA_Temp,             dtype: float, unit: "°F",   nullable: true,  description: "PV net-load-weighted average dry-bulb temperature"}
+      - {name: WA_Dew_Point,        dtype: float, unit: "°F",   nullable: true,  description: "PV weighted average dew point"}
+      - {name: WA_Wind_Chill,       dtype: float, unit: "°F",   nullable: true,  description: "PV weighted average wind chill"}
+      - {name: WA_Heat_Index,       dtype: float, unit: "°F",   nullable: true,  description: "PV weighted average heat index"}
+      - {name: WA_Wind_Speed,       dtype: float, unit: "mph",  nullable: true,  description: "PV weighted average wind speed"}
+      - {name: WA_Wind_Dir,         dtype: float, unit: "deg",  nullable: true,  description: "PV weighted average wind direction"}
+      - {name: WA_RH,               dtype: float, unit: "%",    nullable: true,  description: "PV weighted average relative humidity"}
+      - {name: WA_Cloud_Cover,      dtype: float, unit: "frac", nullable: true,  description: "PV weighted average cloud cover fraction"}
+      - {name: WA_Precip,           dtype: float, unit: "in",   nullable: true,  description: "PV weighted average precipitation"}
+      - {name: WA_Clear_Sky_GHI,    dtype: float, unit: "W/m2", nullable: true,  description: "Weighted average GHI under clear-sky conditions"}
+      - {name: WA_Cloudy_Sky_GHI,   dtype: float, unit: "W/m2", nullable: true,  description: "Weighted average GHI under actual (cloudy) conditions"}
+
+  # ── 3. Cyclic Features ────────────────────────────────────────────────────
+  cyclic_features:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS, PV]
+    source_layer: derived
+    source_tables: []
+    target_path: consumption/cyclic_features
+    index_columns: [obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/cyclic_encoding.py
+    notes: "All values are deterministic from obs_ts. No source data needed. Intermediates Hour/Month/Weekday/DOY/WOY/DOM computed then encoded."
+    features:
+      - {name: HE_sin,      dtype: float, nullable: false, description: "sin(2π × hour_ending / 24)"}
+      - {name: HE_cos,      dtype: float, nullable: false, description: "cos(2π × hour_ending / 24)"}
+      - {name: Weekday_sin, dtype: float, nullable: false, description: "sin(2π × weekday / 7)"}
+      - {name: Weekday_cos, dtype: float, nullable: false, description: "cos(2π × weekday / 7)"}
+      - {name: Month_sin,   dtype: float, nullable: false, description: "sin(2π × month / 12)"}
+      - {name: Month_cos,   dtype: float, nullable: false, description: "cos(2π × month / 12)"}
+      - {name: DOY_sin,     dtype: float, nullable: false, description: "sin(2π × day_of_year / 365.25)"}
+      - {name: DOY_cos,     dtype: float, nullable: false, description: "cos(2π × day_of_year / 365.25)"}
+      - {name: WOY_sin,     dtype: float, nullable: false, description: "sin(2π × week_of_year / 52)"}
+      - {name: WOY_cos,     dtype: float, nullable: false, description: "cos(2π × week_of_year / 52)"}
+      - {name: DOM_sin,     dtype: float, nullable: false, description: "sin(2π × day_of_month / 31)"}
+      - {name: DOM_cos,     dtype: float, nullable: false, description: "cos(2π × day_of_month / 31)"}
+
+  # ── 4. Calendar Features ──────────────────────────────────────────────────
+  calendar_features:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS, PV]
+    source_layer: derived
+    source_tables: []
+    target_path: consumption/calendar_features
+    index_columns: [obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/calendar_features.py
+    notes: "Uses python `holidays` library for US/TX + IL (Rosh Hashanah, Yom Kippur). Season flags based on meteorological definition."
+    features:
+      - {name: Is_Winter,          dtype: bool, nullable: false, description: "1 if Dec/Jan/Feb"}
+      - {name: Is_Summer,          dtype: bool, nullable: false, description: "1 if Jun/Jul/Aug"}
+      - {name: Is_Fall,            dtype: bool, nullable: false, description: "1 if Sep/Oct/Nov"}
+      - {name: Is_Spring,          dtype: bool, nullable: false, description: "1 if Mar/Apr/May"}
+      - {name: Is_Weekend,         dtype: bool, nullable: false, description: "1 if Saturday or Sunday"}
+      - {name: NERC_Holidays,      dtype: bool, nullable: false, description: "1 if NERC-defined holiday (New Year, Memorial, Independence, Labor, Thanksgiving, Christmas)"}
+      - {name: National_Holidays,  dtype: bool, nullable: false, description: "1 if US national holiday"}
+      - {name: State_Holidays,     dtype: bool, nullable: false, description: "1 if Texas state holiday"}
+      - {name: Optional_Holidays,  dtype: bool, nullable: false, description: "1 if optional holiday (Good Friday, Rosh Hashanah, Yom Kippur)"}
+
+  # ── 5. Load Lags — PV ─────────────────────────────────────────────────────
+  load_lags_pv:
+    version: 1
+    grain: hourly
+    load_profile: [PV]
+    source_layer: curated
+    source_tables: [meter_readings]
+    target_path: consumption/load_lags_pv
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/lag_features_pv.py
+    notes: "PV export load lags: lag_1 = 1h prior, lag_2 = 2h prior, lag_6 = 6h prior, lag_24 = 24h prior."
+    features:
+      - {name: lag_1,  dtype: float, unit: "kWh", nullable: true, description: "PV export load 1 hour prior"}
+      - {name: lag_2,  dtype: float, unit: "kWh", nullable: true, description: "PV export load 2 hours prior"}
+      - {name: lag_6,  dtype: float, unit: "kWh", nullable: true, description: "PV export load 6 hours prior"}
+      - {name: lag_24, dtype: float, unit: "kWh", nullable: true, description: "PV export load 24 hours prior"}
+
+  # ── 6. Temperature & Thermal Lags — WR/BUS ────────────────────────────────
+  temp_lags_wr_bus:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus]
+    target_path: consumption/temp_lags_wr_bus
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_lags.py
+    notes: "WA_Temp lags apply to WR and BUS. WA_Wind_Chill and WA_Heat_Index lags apply to BUS only."
+    features:
+      - {name: WA_Temp_lag_1h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 1 hour prior (WR/BUS)"}
+      - {name: WA_Temp_lag_2h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 2 hours prior (WR/BUS)"}
+      - {name: WA_Temp_lag_3h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 3 hours prior (WR/BUS)"}
+      - {name: WA_Temp_lag_4h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 4 hours prior (WR/BUS)"}
+      - {name: WA_Temp_lag_5h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 5 hours prior (WR/BUS)"}
+      - {name: WA_Temp_lag_6h,       dtype: float, unit: "°F", nullable: true, description: "WA_Temp 6 hours prior (WR/BUS)"}
+      - {name: WA_Wind_Chill_lag_1h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 1 hour prior (BUS)"}
+      - {name: WA_Wind_Chill_lag_2h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 2 hours prior (BUS)"}
+      - {name: WA_Wind_Chill_lag_3h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 3 hours prior (BUS)"}
+      - {name: WA_Wind_Chill_lag_4h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 4 hours prior (BUS)"}
+      - {name: WA_Wind_Chill_lag_5h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 5 hours prior (BUS)"}
+      - {name: WA_Wind_Chill_lag_6h, dtype: float, unit: "°F", nullable: true, description: "WA_Wind_Chill 6 hours prior (BUS)"}
+      - {name: WA_Heat_Index_lag_1h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 1 hour prior (BUS)"}
+      - {name: WA_Heat_Index_lag_2h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 2 hours prior (BUS)"}
+      - {name: WA_Heat_Index_lag_3h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 3 hours prior (BUS)"}
+      - {name: WA_Heat_Index_lag_4h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 4 hours prior (BUS)"}
+      - {name: WA_Heat_Index_lag_5h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 5 hours prior (BUS)"}
+      - {name: WA_Heat_Index_lag_6h, dtype: float, unit: "°F", nullable: true, description: "WA_Heat_Index 6 hours prior (BUS)"}
+
+  # ── 7. Temp Moving Averages — WR ──────────────────────────────────────────
+  temp_mva_wr:
+    version: 1
+    grain: hourly
+    load_profile: [WR]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus]
+    target_path: consumption/temp_mva_wr
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_mva_wr.py
+    features:
+      - {name: WA_Temp_4h_mva,        dtype: float, unit: "°F",  nullable: true, description: "4-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Temp_6h_mva,        dtype: float, unit: "°F",  nullable: true, description: "6-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Temp_8h_mva,        dtype: float, unit: "°F",  nullable: true, description: "8-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Temp_12h_mva,       dtype: float, unit: "°F",  nullable: true, description: "12-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Temp_24h_mva,       dtype: float, unit: "°F",  nullable: true, description: "24-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Temp_48h_mva,       dtype: float, unit: "°F",  nullable: true, description: "48-hour moving average of WA_Temp (WR)"}
+      - {name: WA_Wind_Speed_4h_mva,  dtype: float, unit: "mph", nullable: true, description: "4-hour moving average of WA_Wind_Speed (WR)"}
+      - {name: WA_Wind_Speed_6h_mva,  dtype: float, unit: "mph", nullable: true, description: "6-hour moving average of WA_Wind_Speed (WR)"}
+      - {name: WA_Wind_Speed_8h_mva,  dtype: float, unit: "mph", nullable: true, description: "8-hour moving average of WA_Wind_Speed (WR)"}
+      - {name: WA_Wind_Speed_12h_mva, dtype: float, unit: "mph", nullable: true, description: "12-hour moving average of WA_Wind_Speed (WR)"}
+      - {name: WA_Wind_Speed_24h_mva, dtype: float, unit: "mph", nullable: true, description: "24-hour moving average of WA_Wind_Speed (WR)"}
+      - {name: WA_Wind_Speed_48h_mva, dtype: float, unit: "mph", nullable: true, description: "48-hour moving average of WA_Wind_Speed (WR)"}
+
+  # ── 8. Temp Moving Averages — BUS ─────────────────────────────────────────
+  temp_mva_bus:
+    version: 1
+    grain: hourly
+    load_profile: [BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus]
+    target_path: consumption/temp_mva_bus
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_mva_bus.py
+    features:
+      - {name: WA_Temp_3h_mva,       dtype: float, unit: "°F", nullable: true, description: "3-hour moving average of WA_Temp (BUS)"}
+      - {name: WA_Wind_Chill_3h_mva, dtype: float, unit: "°F", nullable: true, description: "3-hour moving average of WA_Wind_Chill (BUS)"}
+      - {name: WA_Heat_Index_3h_mva, dtype: float, unit: "°F", nullable: true, description: "3-hour moving average of WA_Heat_Index (BUS)"}
+
+  # ── 9. Thermal Stress — BUS ───────────────────────────────────────────────
+  thermal_stress:
+    version: 1
+    grain: hourly
+    load_profile: [BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus]
+    target_path: consumption/thermal_stress
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/thermal_stress.py
+    features:
+      - {name: HDD, dtype: float, unit: "°F·day", nullable: false, description: "Heating Degree Day: max(0, 45 - WA_Temp)"}
+      - {name: CDD, dtype: float, unit: "°F·day", nullable: false, description: "Cooling Degree Day: max(0, WA_Temp - 65)"}
+
+  # ── 10. Non-linear Weather Features — WR/BUS ──────────────────────────────
+  nonlinear_weather:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus, cyclic_features]
+    target_path: consumption/nonlinear_weather
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/nonlinear_weather.py
+    notes: "Requires cyclic_features (HE_sin/cos) to be materialised first."
+    features:
+      - {name: Temp_Squared,         dtype: float, nullable: false, description: "WA_Temp² — captures parabolic temperature-load relationship"}
+      - {name: Temp_Interaction_Sin, dtype: float, nullable: false, description: "WA_Temp × HE_sin — temperature sensitivity by time-of-day (sine component)"}
+      - {name: Temp_Interaction_Cos, dtype: float, nullable: false, description: "WA_Temp × HE_cos — temperature sensitivity by time-of-day (cosine component)"}
+
+  # ── 11. Delayed MVA — PV ─────────────────────────────────────────────────
+  delayed_mva_pv:
+    version: 1
+    grain: hourly
+    load_profile: [PV]
+    source_layer: consumption
+    source_tables: [weather_weighted_pv]
+    target_path: consumption/delayed_mva_pv
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/delayed_mva_pv.py
+    notes: "shift(2).rolling(4) — 4-hour MVA with 2-hour delay. Prevents lookahead leakage in PV models."
+    features:
+      - {name: WA_Temp_ma4_delay2,           dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Temp (PV)"}
+      - {name: WA_Dew_Point_ma4_delay2,      dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Dew_Point (PV)"}
+      - {name: WA_Heat_Index_ma4_delay2,     dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Heat_Index (PV)"}
+      - {name: WA_Wind_Chill_ma4_delay2,     dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Wind_Chill (PV)"}
+      - {name: WA_Precip_ma4_delay2,         dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Precip (PV)"}
+      - {name: WA_Cloud_Cover_ma4_delay2,    dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Cloud_Cover (PV)"}
+      - {name: WA_RH_ma4_delay2,             dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_RH (PV)"}
+      - {name: WA_Wind_Dir_ma4_delay2,       dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Wind_Dir (PV)"}
+      - {name: WA_Wind_Speed_ma4_delay2,     dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Wind_Speed (PV)"}
+      - {name: WA_Cloudy_Sky_GHI_ma4_delay2, dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Cloudy_Sky_GHI (PV)"}
+      - {name: WA_Clear_Sky_GHI_ma4_delay2,  dtype: float, nullable: true, description: "4h MVA with 2h delay of WA_Clear_Sky_GHI (PV)"}
+
+  # ── 12. Growth Tracking — WR/BUS ──────────────────────────────────────────
+  growth_tracking:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: curated
+    source_tables: [meter_readings]
+    target_path: consumption/growth_tracking
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/growth_tracking.py
+    features:
+      - {name: hours_since_epoch, dtype: int, nullable: false, description: "Hours elapsed since 2015-01-01 00:00 UTC — captures long-run load growth trend"}
+      - {name: Active_premises,   dtype: int, nullable: false, description: "Count of distinct active meter IDs in the weather zone at obs_ts"}
+  weather_weighted_wr_bus_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: curated
+    source_tables: [weather_forecast_observations, meter_readings]
+    target_path: consumption/weather_weighted_wr_bus_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/weather_weighted_forecast.py
+    features:
+      - {name: WA_Temp_fcst, dtype: float, nullable: true, description: "Forecast load-weighted temperature"}
+      - {name: WA_Dew_Point_fcst, dtype: float, nullable: true, description: "Forecast load-weighted dew point"}
+      - {name: WA_Wind_Chill_fcst, dtype: float, nullable: true, description: "Forecast load-weighted wind chill"}
+      - {name: WA_Heat_Index_fcst, dtype: float, nullable: true, description: "Forecast load-weighted heat index"}
+      - {name: WA_Wind_Speed_fcst, dtype: float, nullable: true, description: "Forecast load-weighted wind speed"}
+      - {name: WA_Wind_Dir_fcst, dtype: float, nullable: true, description: "Forecast load-weighted wind direction"}
+      - {name: WA_RH_fcst, dtype: float, nullable: true, description: "Forecast load-weighted relative humidity"}
+      - {name: WA_Cloud_Cover_fcst, dtype: float, nullable: true, description: "Forecast load-weighted cloud cover"}
+      - {name: WA_Precip_fcst, dtype: float, nullable: true, description: "Forecast load-weighted precipitation"}
+
+  weather_weighted_pv_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [PV]
+    source_layer: curated
+    source_tables: [weather_forecast_observations, meter_readings]
+    target_path: consumption/weather_weighted_pv_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/weather_weighted_forecast.py
+    features:
+      - {name: WA_Temp_fcst, dtype: float, nullable: true, description: "Forecast PV weighted temperature"}
+      - {name: WA_Clear_Sky_GHI_fcst, dtype: float, nullable: true, description: "Forecast PV weighted clear-sky GHI"}
+      - {name: WA_Cloudy_Sky_GHI_fcst, dtype: float, nullable: true, description: "Forecast PV weighted cloudy-sky GHI"}
+
+  temp_lags_wr_bus_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus_forecast]
+    target_path: consumption/temp_lags_wr_bus_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_lags_forecast.py
+    features:
+      - {name: WA_Temp_fcst_lag_1h, dtype: float, nullable: true, description: "1h lag of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_lag_2h, dtype: float, nullable: true, description: "2h lag of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_lag_3h, dtype: float, nullable: true, description: "3h lag of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_lag_4h, dtype: float, nullable: true, description: "4h lag of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_lag_5h, dtype: float, nullable: true, description: "5h lag of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_lag_6h, dtype: float, nullable: true, description: "6h lag of WA_Temp_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_1h, dtype: float, nullable: true, description: "1h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_2h, dtype: float, nullable: true, description: "2h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_3h, dtype: float, nullable: true, description: "3h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_4h, dtype: float, nullable: true, description: "4h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_5h, dtype: float, nullable: true, description: "5h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Wind_Chill_fcst_lag_6h, dtype: float, nullable: true, description: "6h lag of WA_Wind_Chill_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_1h, dtype: float, nullable: true, description: "1h lag of WA_Heat_Index_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_2h, dtype: float, nullable: true, description: "2h lag of WA_Heat_Index_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_3h, dtype: float, nullable: true, description: "3h lag of WA_Heat_Index_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_4h, dtype: float, nullable: true, description: "4h lag of WA_Heat_Index_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_5h, dtype: float, nullable: true, description: "5h lag of WA_Heat_Index_fcst"}
+      - {name: WA_Heat_Index_fcst_lag_6h, dtype: float, nullable: true, description: "6h lag of WA_Heat_Index_fcst"}
+
+  temp_mva_wr_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [WR]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus_forecast]
+    target_path: consumption/temp_mva_wr_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_mva_wr_forecast.py
+    features:
+      - {name: WA_Temp_fcst_4h_mva, dtype: float, nullable: true, description: "4h moving average of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_6h_mva, dtype: float, nullable: true, description: "6h moving average of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_8h_mva, dtype: float, nullable: true, description: "8h moving average of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_12h_mva, dtype: float, nullable: true, description: "12h moving average of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_24h_mva, dtype: float, nullable: true, description: "24h moving average of WA_Temp_fcst"}
+      - {name: WA_Temp_fcst_48h_mva, dtype: float, nullable: true, description: "48h moving average of WA_Temp_fcst"}
+      - {name: WA_Wind_Speed_fcst_4h_mva, dtype: float, nullable: true, description: "4h moving average of WA_Wind_Speed_fcst"}
+      - {name: WA_Wind_Speed_fcst_6h_mva, dtype: float, nullable: true, description: "6h moving average of WA_Wind_Speed_fcst"}
+      - {name: WA_Wind_Speed_fcst_8h_mva, dtype: float, nullable: true, description: "8h moving average of WA_Wind_Speed_fcst"}
+      - {name: WA_Wind_Speed_fcst_12h_mva, dtype: float, nullable: true, description: "12h moving average of WA_Wind_Speed_fcst"}
+      - {name: WA_Wind_Speed_fcst_24h_mva, dtype: float, nullable: true, description: "24h moving average of WA_Wind_Speed_fcst"}
+      - {name: WA_Wind_Speed_fcst_48h_mva, dtype: float, nullable: true, description: "48h moving average of WA_Wind_Speed_fcst"}
+
+  temp_mva_bus_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus_forecast]
+    target_path: consumption/temp_mva_bus_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/temp_mva_bus_forecast.py
+    features:
+      - {name: WA_Temp_fcst_3h_mva, dtype: float, nullable: true, description: "3h moving average of WA_Temp_fcst"}
+      - {name: WA_Wind_Chill_fcst_3h_mva, dtype: float, nullable: true, description: "3h moving average of WA_Wind_Chill_fcst"}
+      - {name: WA_Heat_Index_fcst_3h_mva, dtype: float, nullable: true, description: "3h moving average of WA_Heat_Index_fcst"}
+
+  thermal_stress_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus_forecast]
+    target_path: consumption/thermal_stress_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/thermal_stress_forecast.py
+    features:
+      - {name: HDD_fcst, dtype: float, nullable: false, description: "Forecast heating degree day"}
+      - {name: CDD_fcst, dtype: float, nullable: false, description: "Forecast cooling degree day"}
+
+  nonlinear_weather_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [WR, BUS]
+    source_layer: consumption
+    source_tables: [weather_weighted_wr_bus_forecast, cyclic_features]
+    target_path: consumption/nonlinear_weather_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/nonlinear_weather_forecast.py
+    features:
+      - {name: Temp_fcst_squared, dtype: float, nullable: false, description: "Forecast WA_Temp squared"}
+      - {name: Temp_fcst_interaction_sin, dtype: float, nullable: false, description: "Forecast WA_Temp times HE_sin"}
+      - {name: Temp_fcst_interaction_cos, dtype: float, nullable: false, description: "Forecast WA_Temp times HE_cos"}
+
+  delayed_mva_pv_forecast:
+    version: 1
+    grain: hourly
+    load_profile: [PV]
+    source_layer: consumption
+    source_tables: [weather_weighted_pv_forecast]
+    target_path: consumption/delayed_mva_pv_forecast
+    index_columns: [load_profile, weather_zone, obs_ts]
+    refresh_schedule: "0 2 * * *"
+    pipeline_script: pipelines/curated_to_consumption/delayed_mva_pv_forecast.py
+    features:
+      - {name: WA_Temp_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Temp_fcst"}
+      - {name: WA_Dew_Point_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Dew_Point_fcst"}
+      - {name: WA_Heat_Index_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Heat_Index_fcst"}
+      - {name: WA_Wind_Chill_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Wind_Chill_fcst"}
+      - {name: WA_Precip_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Precip_fcst"}
+      - {name: WA_Cloud_Cover_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Cloud_Cover_fcst"}
+      - {name: WA_RH_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_RH_fcst"}
+      - {name: WA_Wind_Dir_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Wind_Dir_fcst"}
+      - {name: WA_Wind_Speed_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Wind_Speed_fcst"}
+      - {name: WA_Cloudy_Sky_GHI_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Cloudy_Sky_GHI_fcst"}
+      - {name: WA_Clear_Sky_GHI_fcst_ma4_delay2, dtype: float, nullable: true, description: "Forecast delayed MVA of WA_Clear_Sky_GHI_fcst"}
